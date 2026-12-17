@@ -1,17 +1,25 @@
 #include "backend.h"
 
+#include <aidl/android/hardware/graphics/common/BlendMode.h>
 #include <aidl/android/hardware/graphics/common/Dataspace.h>
+#include <aidl/android/hardware/graphics/common/FRect.h>
 #include <aidl/android/hardware/graphics/common/Rect.h>
 #include <aidl/android/hardware/graphics/composer3/BnComposerCallback.h>
 #include <aidl/android/hardware/graphics/composer3/ColorMode.h>
 #include <aidl/android/hardware/graphics/composer3/CommandResultPayload.h>
+#include <aidl/android/hardware/graphics/composer3/Composition.h>
 #include <aidl/android/hardware/graphics/composer3/DisplayAttribute.h>
 #include <aidl/android/hardware/graphics/composer3/DisplayBrightness.h>
 #include <aidl/android/hardware/graphics/composer3/DisplayCommand.h>
 #include <aidl/android/hardware/graphics/composer3/IComposer.h>
 #include <aidl/android/hardware/graphics/composer3/IComposerClient.h>
+#include <aidl/android/hardware/graphics/composer3/LayerCommand.h>
+#include <aidl/android/hardware/graphics/composer3/ParcelableBlendMode.h>
+#include <aidl/android/hardware/graphics/composer3/ParcelableComposition.h>
+#include <aidl/android/hardware/graphics/composer3/PlaneAlpha.h>
 #include <aidl/android/hardware/graphics/composer3/PowerMode.h>
 #include <aidl/android/hardware/graphics/composer3/RenderIntent.h>
+#include <aidl/android/hardware/graphics/composer3/ZOrder.h>
 #include <aidlcommonsupport/NativeHandle.h>
 #include <android-base/logging.h>
 #include <android/binder_manager.h>
@@ -235,8 +243,28 @@ class AidlComposerBackend final : public IHwcBackend {
         if (out_present_fence_fd) *out_present_fence_fd = -1;
         if (!client_ || handle == nullptr) return false;
 
+        const int64_t did = static_cast<int64_t>(display_id);
+        int64_t layer_id = EnsureClientLayer(display_id, width, height);
+
         aidl_hwc::DisplayCommand cmd;
-        cmd.display = static_cast<int64_t>(display_id);
+        cmd.display = did;
+
+        if (layer_id >= 0) {
+            aidl_hwc::LayerCommand lcmd;
+            lcmd.layer = layer_id;
+            lcmd.composition = aidl_hwc::ParcelableComposition{aidl_hwc::Composition::CLIENT};
+            lcmd.blendMode = aidl_hwc::ParcelableBlendMode{aidl_common::BlendMode::NONE};
+            lcmd.planeAlpha = aidl_hwc::PlaneAlpha{1.0f};
+            lcmd.z = aidl_hwc::ZOrder{0};
+            aidl_common::Rect frame{0, 0, static_cast<int32_t>(width),
+                                    static_cast<int32_t>(height)};
+            lcmd.displayFrame = frame;
+            lcmd.sourceCrop = aidl_common::FRect{0.0f, 0.0f, static_cast<float>(width),
+                                                 static_cast<float>(height)};
+            lcmd.visibleRegion.emplace();
+            lcmd.visibleRegion->push_back(frame);
+            cmd.layers.push_back(std::move(lcmd));
+        }
 
         aidl_hwc::ClientTarget target;
         target.buffer.slot = static_cast<int32_t>(slot);
@@ -383,12 +411,27 @@ class AidlComposerBackend final : public IHwcBackend {
         return m;
     }
 
+    int64_t EnsureClientLayer(uint64_t display_id, uint32_t /*w*/, uint32_t /*h*/) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = client_layers_.find(display_id);
+        if (it != client_layers_.end()) return it->second;
+        int64_t layer_id = -1;
+        if (client_ &&
+            client_->createLayer(static_cast<int64_t>(display_id), 1, &layer_id).isOk() &&
+            layer_id >= 0) {
+            client_layers_[display_id] = layer_id;
+            return layer_id;
+        }
+        return -1;
+    }
+
     void HandleHotplug(uint64_t display_id, bool connected) {
         if (!connected) {
             std::lock_guard<std::mutex> lock(mu_);
             displays_.erase(display_id);
             modes_.erase(display_id);
             vsync_seq_.erase(display_id);
+            client_layers_.erase(display_id);
             return;
         }
 
@@ -456,6 +499,7 @@ class AidlComposerBackend final : public IHwcBackend {
     std::map<uint64_t, hwc_bridge_display_info_t> displays_;
     std::map<uint64_t, std::vector<hwc_bridge_mode_info_t>> modes_;
     std::map<uint64_t, uint64_t> vsync_seq_;
+    std::map<uint64_t, int64_t> client_layers_;
 };
 
 }  // namespace
