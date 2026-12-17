@@ -1,4 +1,4 @@
 service hwc_drm_bridge /system/bin/hwc-drm-bridged
     class main
     user root
-    group root system
+    group root system graphics
