@@ -108,6 +108,9 @@ bool DrmDevice::TryOpen(const std::string& path) {
 
     ProbeResources();
 
+    // Release DRM master so Wayland compositors (Weston/KWin/harmonia-wm) can acquire KMS scanout.
+    DrmIoctl(fd_, DRM_IOCTL_DROP_MASTER, nullptr);
+
     LOG(INFO) << "hwc-drm-bridge: opened " << node_path_ << " (driver=" << driver_name_
               << ", atomic=" << (atomic_supported_ ? 1 : 0) << ", writeback_cap=" << (wb_cap ? 1 : 0)
               << ", writeback_conn=" << writeback_connector_id_
