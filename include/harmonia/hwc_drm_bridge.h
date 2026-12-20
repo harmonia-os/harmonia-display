@@ -7,8 +7,8 @@
 extern "C" {
 #endif
 
-#define HWC_DRM_BRIDGE_SOCKET_PATH "/run/hwc-drm-bridge.sock"
-#define HWC_DRM_BRIDGE_FALLBACK_SOCKET_PATH "/dev/socket/hwc-drm-bridge.sock"
+#define HWC_DRM_BRIDGE_SOCKET_PATH "/run/harmonia-display.sock"
+#define HWC_DRM_BRIDGE_FALLBACK_SOCKET_PATH "/dev/socket/harmonia-display.sock"
 #define HWC_DRM_BRIDGE_SOCKET_ENV "HWC_DRM_BRIDGE_SOCKET"
 
 typedef enum {

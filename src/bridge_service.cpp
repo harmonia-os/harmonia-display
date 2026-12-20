@@ -179,10 +179,7 @@ bool BridgeService::Initialize(const BridgeOptions& opts) {
         }
     }
 
-    // 1. Open best DRM card (preferring vkms/writeback when present) and release DRM master.
-    drm_.OpenBestCard();
-
-    // 2. Probe Android HWComposer HALs: AIDL composer3 first, then HIDL composer@2.4/2.1.
+    // 1. Probe Android HWComposer HALs first so vendor HWC can claim DRM master cleanly.
     auto aidl_backend = CreateAidlComposerBackend();
     if (aidl_backend && aidl_backend->Initialize(wait_ms)) {
         backend_ = std::move(aidl_backend);
@@ -192,6 +189,9 @@ bool BridgeService::Initialize(const BridgeOptions& opts) {
             backend_ = std::move(hidl_backend);
         }
     }
+
+    // 2. Open best DRM card (preferring vkms/writeback when present) for pump/fallback.
+    drm_.OpenBestCard();
 
     // 3. Bind Unix control socket.
     if (!BindControlSocket(opts.socket_path)) {

@@ -1,20 +1,89 @@
+// Direct AIDL IAllocator + Stable-C AIMapper5 implementation of GrallocPool
+// without libui dependency.
+
 #include "gralloc_pool.h"
 
+#include <aidl/android/hardware/graphics/allocator/AllocationResult.h>
+#include <aidl/android/hardware/graphics/allocator/BufferDescriptorInfo.h>
+#include <aidl/android/hardware/graphics/allocator/IAllocator.h>
+#include <aidl/android/hardware/graphics/common/BufferUsage.h>
+#include <aidl/android/hardware/graphics/common/PixelFormat.h>
+#include <aidlcommonsupport/NativeHandle.h>
 #include <android-base/logging.h>
-#include <android-base/unique_fd.h>
-#include <hardware/gralloc.h>
-#include <hardware/gralloc1.h>
+#include <android-base/properties.h>
+#include <android/binder_manager.h>
+#include <android/hardware/graphics/mapper/IMapper.h>
+#include <dlfcn.h>
 #include <sync/sync.h>
-#include <system/graphics.h>
-#include <ui/GraphicBufferAllocator.h>
-#include <ui/GraphicBufferMapper.h>
-#include <ui/Rect.h>
 #include <unistd.h>
+#include <vndksupport/linker.h>
 
 #include <algorithm>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace harmonia::hwc {
+
+namespace aidl_alloc = aidl::android::hardware::graphics::allocator;
+namespace aidl_common = aidl::android::hardware::graphics::common;
+
+namespace {
+
+using LoadIMapperFn = AIMapper_Error (*)(AIMapper**);
+
+AIMapper* GetMapper() {
+    static AIMapper* s_mapper = []() -> AIMapper* {
+        std::vector<std::string> candidates;
+        std::string prop = android::base::GetProperty("ro.hardware.gralloc", "");
+        if (!prop.empty()) {
+            candidates.push_back("mapper." + prop + ".so");
+            candidates.push_back("/vendor/lib64/hw/mapper." + prop + ".so");
+        }
+        candidates.push_back("mapper.minigbm.so");
+        candidates.push_back("/vendor/lib64/hw/mapper.minigbm.so");
+        candidates.push_back("mapper.qti.so");
+        candidates.push_back("/vendor/lib64/hw/mapper.qti.so");
+        candidates.push_back("mapper.default.so");
+        candidates.push_back("/vendor/lib64/hw/mapper.default.so");
+
+        for (const auto& name : candidates) {
+            void* handle = android_load_sphal_library(name.c_str(), RTLD_LOCAL | RTLD_NOW);
+            if (!handle) {
+                handle = dlopen(name.c_str(), RTLD_LOCAL | RTLD_NOW);
+            }
+            if (!handle) continue;
+            auto fn = reinterpret_cast<LoadIMapperFn>(dlsym(handle, "AIMapper_loadIMapper"));
+            if (!fn) continue;
+            AIMapper* mapper = nullptr;
+            if (fn(&mapper) == AIMAPPER_ERROR_NONE && mapper != nullptr) {
+                LOG(INFO) << "hwc-drm-bridge: loaded AIMapper from " << name
+                          << " (version=" << mapper->version << ")";
+                return mapper;
+            }
+        }
+        LOG(WARNING) << "hwc-drm-bridge: failed to load AIMapper5 library";
+        return nullptr;
+    }();
+    return s_mapper;
+}
+
+std::shared_ptr<aidl_alloc::IAllocator> GetAllocator() {
+    static constexpr const char* kInst = "android.hardware.graphics.allocator.IAllocator/default";
+    ndk::SpAIBinder binder(AServiceManager_waitForService(kInst));
+    if (!binder.get()) {
+        LOG(ERROR) << "hwc-drm-bridge: IAllocator service unavailable";
+        return nullptr;
+    }
+    return aidl_alloc::IAllocator::fromBinder(binder);
+}
+
+constexpr uint64_t kUsageComposer = static_cast<uint64_t>(aidl_common::BufferUsage::COMPOSER_OVERLAY);
+constexpr uint64_t kUsageRender = static_cast<uint64_t>(aidl_common::BufferUsage::GPU_RENDER_TARGET);
+constexpr uint64_t kUsageTexture = static_cast<uint64_t>(aidl_common::BufferUsage::GPU_TEXTURE);
+constexpr uint64_t kUsageCpuWriteOften = static_cast<uint64_t>(aidl_common::BufferUsage::CPU_WRITE_OFTEN);
+
+}  // namespace
 
 GrallocPool::~GrallocPool() {
     ReleaseAll();
@@ -27,14 +96,19 @@ void GrallocPool::ReleaseAll() {
 
 void GrallocPool::ReleaseAllLocked() {
     if (!allocated_) return;
-    auto& allocator = android::GraphicBufferAllocator::get();
+    AIMapper* mapper = GetMapper();
     for (auto& s : slots_) {
         if (s.release_fence_fd >= 0) {
             close(s.release_fence_fd);
             s.release_fence_fd = -1;
         }
         if (s.handle != nullptr) {
-            allocator.free(s.handle);
+            if (mapper && mapper->v5.freeBuffer) {
+                mapper->v5.freeBuffer(s.handle);
+            } else {
+                native_handle_close(const_cast<native_handle_t*>(s.handle));
+                native_handle_delete(const_cast<native_handle_t*>(s.handle));
+            }
             s.handle = nullptr;
         }
         s.stride_pixels = 0;
@@ -54,29 +128,56 @@ bool GrallocPool::EnsureAllocated(uint32_t width, uint32_t height) {
 
     ReleaseAllLocked();
 
+    auto allocator = GetAllocator();
+    if (!allocator) return false;
+    AIMapper* mapper = GetMapper();
+
     static constexpr uint64_t kUsageCandidates[] = {
-            GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_HW_FB | GRALLOC_USAGE_SW_WRITE_OFTEN,
-            GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_SW_WRITE_OFTEN,
-            GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_SW_WRITE_OFTEN,
-            GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_SW_WRITE_OFTEN,
-            GRALLOC_USAGE_SW_WRITE_OFTEN,
+            kUsageComposer | kUsageRender | kUsageCpuWriteOften,
+            kUsageComposer | kUsageCpuWriteOften,
+            kUsageTexture | kUsageCpuWriteOften,
+            kUsageCpuWriteOften,
     };
 
-    auto& allocator = android::GraphicBufferAllocator::get();
     for (uint64_t usage : kUsageCandidates) {
+        aidl_alloc::BufferDescriptorInfo info{};
+        std::string name = "hwc-drm-bridge";
+        info.name.fill(0);
+        std::memcpy(info.name.data(), name.data(), std::min(name.size(), info.name.size() - 1));
+        info.width = static_cast<int32_t>(width);
+        info.height = static_cast<int32_t>(height);
+        info.layerCount = 1;
+        info.format = aidl_common::PixelFormat::RGBA_8888;
+        info.usage = static_cast<aidl_common::BufferUsage>(usage);
+        info.reservedSize = 0;
+
+        aidl_alloc::AllocationResult result{};
+        auto status = allocator->allocate2(info, static_cast<int32_t>(kSlotCount), &result);
+        if (!status.isOk() || result.buffers.size() < kSlotCount) {
+            continue;
+        }
+
         bool ok = true;
         for (uint32_t i = 0; i < kSlotCount; ++i) {
-            buffer_handle_t handle = nullptr;
-            uint32_t stride = 0;
-            android::status_t st =
-                    allocator.allocate(width, height, HAL_PIXEL_FORMAT_RGBA_8888, 1, usage, &handle,
-                                       &stride, "hwc-drm-bridge");
-            if (st != android::OK || handle == nullptr) {
+            native_handle_t* raw = android::makeFromAidl(result.buffers[i]);
+            if (!raw) {
                 ok = false;
                 break;
             }
-            slots_[i].handle = handle;
-            slots_[i].stride_pixels = stride;
+            buffer_handle_t imported = nullptr;
+            if (mapper && mapper->v5.importBuffer) {
+                AIMapper_Error err = mapper->v5.importBuffer(raw, &imported);
+                native_handle_close(raw);
+                native_handle_delete(raw);
+                if (err != AIMAPPER_ERROR_NONE || imported == nullptr) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                imported = raw;
+            }
+            slots_[i].handle = imported;
+            slots_[i].stride_pixels = static_cast<uint32_t>(result.stride);
             slots_[i].release_fence_fd = -1;
         }
         if (ok) {
@@ -89,7 +190,6 @@ bool GrallocPool::EnsureAllocated(uint32_t width, uint32_t height) {
                       << ", usage=0x" << std::hex << usage << std::dec << ")";
             return true;
         }
-        // Clean up partial allocation before trying next usage mask.
         allocated_ = true;
         ReleaseAllLocked();
     }
@@ -140,6 +240,9 @@ bool GrallocPool::CopyPixels(uint32_t slot, const uint8_t* src, uint32_t src_str
     if (out_acquire_fence_fd) *out_acquire_fence_fd = -1;
     if (!src || slot >= kSlotCount) return false;
 
+    AIMapper* mapper = GetMapper();
+    if (!mapper || !mapper->v5.lock || !mapper->v5.unlock) return false;
+
     buffer_handle_t handle = nullptr;
     uint32_t dst_stride_px = 0;
     uint32_t dst_w = 0;
@@ -154,11 +257,10 @@ bool GrallocPool::CopyPixels(uint32_t slot, const uint8_t* src, uint32_t src_str
     }
 
     void* vaddr = nullptr;
-    android::Rect bounds(static_cast<int32_t>(dst_w), static_cast<int32_t>(dst_h));
-    auto& mapper = android::GraphicBufferMapper::get();
-    android::status_t st = mapper.lock(handle, GRALLOC_USAGE_SW_WRITE_OFTEN, bounds, &vaddr);
-    if (st != android::OK || vaddr == nullptr) {
-        LOG(WARNING) << "hwc-drm-bridge: gralloc lock failed (err=" << st << ")";
+    ARect bounds{0, 0, static_cast<int32_t>(dst_w), static_cast<int32_t>(dst_h)};
+    AIMapper_Error err = mapper->v5.lock(handle, kUsageCpuWriteOften, bounds, -1, &vaddr);
+    if (err != AIMAPPER_ERROR_NONE || vaddr == nullptr) {
+        LOG(WARNING) << "hwc-drm-bridge: gralloc lock failed (err=" << err << ")";
         return false;
     }
 
@@ -186,21 +288,22 @@ bool GrallocPool::CopyPixels(uint32_t slot, const uint8_t* src, uint32_t src_str
         }
     }
 
-    android::base::unique_fd fence;
-    st = mapper.unlock(handle, &fence);
-    if (st != android::OK) {
-        LOG(WARNING) << "hwc-drm-bridge: gralloc unlock failed (err=" << st << ")";
+    int fence = -1;
+    err = mapper->v5.unlock(handle, &fence);
+    if (err != AIMAPPER_ERROR_NONE) {
+        LOG(WARNING) << "hwc-drm-bridge: gralloc unlock failed (err=" << err << ")";
         return false;
     }
-    if (out_acquire_fence_fd) {
-        *out_acquire_fence_fd = fence.release();
-    }
+    if (out_acquire_fence_fd) *out_acquire_fence_fd = fence;
     return true;
 }
 
 bool GrallocPool::FillTestPattern(uint32_t slot, uint64_t frame_index, int* out_acquire_fence_fd) {
     if (out_acquire_fence_fd) *out_acquire_fence_fd = -1;
     if (slot >= kSlotCount) return false;
+
+    AIMapper* mapper = GetMapper();
+    if (!mapper || !mapper->v5.lock || !mapper->v5.unlock) return false;
 
     buffer_handle_t handle = nullptr;
     uint32_t dst_stride_px = 0;
@@ -216,23 +319,16 @@ bool GrallocPool::FillTestPattern(uint32_t slot, uint64_t frame_index, int* out_
     }
 
     void* vaddr = nullptr;
-    android::Rect bounds(static_cast<int32_t>(w), static_cast<int32_t>(h));
-    auto& mapper = android::GraphicBufferMapper::get();
-    android::status_t st = mapper.lock(handle, GRALLOC_USAGE_SW_WRITE_OFTEN, bounds, &vaddr);
-    if (st != android::OK || vaddr == nullptr) {
-        LOG(WARNING) << "hwc-drm-bridge: gralloc lock for test pattern failed (err=" << st << ")";
+    ARect bounds{0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+    AIMapper_Error err = mapper->v5.lock(handle, kUsageCpuWriteOften, bounds, -1, &vaddr);
+    if (err != AIMAPPER_ERROR_NONE || vaddr == nullptr) {
+        LOG(WARNING) << "hwc-drm-bridge: gralloc lock for test pattern failed (err=" << err << ")";
         return false;
     }
 
-    // SMPTE-style 7 color bars (RGBA8888 little-endian: 0xAABBGGRR) + moving horizontal indicator.
     static constexpr uint32_t kBars[7] = {
-            0xFFC0C0C0u,  // gray
-            0xFF00C0C0u,  // yellow
-            0xFFC0C000u,  // cyan
-            0xFF00C000u,  // green
-            0xFFC000C0u,  // magenta
-            0xFF0000C0u,  // red
-            0xFFC00000u,  // blue
+            0xFFC0C0C0u, 0xFF00C0C0u, 0xFFC0C000u, 0xFF00C000u,
+            0xFFC000C0u, 0xFF0000C0u, 0xFFC00000u,
     };
     const uint32_t bar_y = static_cast<uint32_t>((frame_index * 16) % std::max(1u, h));
     auto* dst = static_cast<uint32_t*>(vaddr);
@@ -256,15 +352,13 @@ bool GrallocPool::FillTestPattern(uint32_t slot, uint64_t frame_index, int* out_
         }
     }
 
-    android::base::unique_fd fence;
-    st = mapper.unlock(handle, &fence);
-    if (st != android::OK) {
-        LOG(WARNING) << "hwc-drm-bridge: gralloc unlock failed (err=" << st << ")";
+    int fence = -1;
+    err = mapper->v5.unlock(handle, &fence);
+    if (err != AIMAPPER_ERROR_NONE) {
+        LOG(WARNING) << "hwc-drm-bridge: gralloc unlock failed (err=" << err << ")";
         return false;
     }
-    if (out_acquire_fence_fd) {
-        *out_acquire_fence_fd = fence.release();
-    }
+    if (out_acquire_fence_fd) *out_acquire_fence_fd = fence;
     return true;
 }
 

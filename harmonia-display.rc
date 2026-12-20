@@ -1,0 +1,4 @@
+service harmonia_display /system/bin/harmonia-displayd --wait-hwc-ms 5000
+    class main
+    user root
+    group root system graphics
